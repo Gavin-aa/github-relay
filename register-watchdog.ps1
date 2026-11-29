@@ -1,5 +1,5 @@
 ﻿# 注册看门狗计划任务（需管理员）。顺手修掉 install.ps1 里"不校验就记成功"的毛病。
-$root = 'D:\thinking\dsh\github-relay'
+$root = $PSScriptRoot
 $logFile = Join-Path $root 'watchdog-register.log'
 function Log($m) {
   $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m

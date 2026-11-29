@@ -1,6 +1,6 @@
-# 生成本地 CA + MITM 叶子证书，装 CA 到当前用户根存储（不需要管理员）
+﻿# 生成本地 CA + MITM 叶子证书，装 CA 到当前用户根存储（不需要管理员）
 $ErrorActionPreference = 'Stop'
-$dir = 'D:\thinking\dsh\github-relay\certs'
+$dir = (Join-Path $PSScriptRoot 'certs')
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
 $existingCa = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=DSH Relay Local CA' -and $_.HasPrivateKey } | Select-Object -First 1

@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 try { $Host.UI.RawUI.WindowTitle = 'GitHub 加速器 卸载' } catch {}
 
-$root = 'D:\thinking\dsh\github-relay'
+$root = $PSScriptRoot
 $logFile = Join-Path $root 'uninstall.log'
 $TASK_AUTOSTART = 'GitHubAccel-Autostart'
 $TASK_WATCHDOG = 'GitHubAccel-Watchdog'

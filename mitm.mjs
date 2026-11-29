@@ -91,7 +91,7 @@ const MITM_ALIAS = {
 }
 const MITM_HOSTS = new Set(Object.keys(MITM_ALIAS))
 const MITM_PFX_PATH = join(HERE, 'certs', 'mitm.pfx')
-const MITM_PFX_PASS = 'dshrelay'
+const MITM_PFX_PASS = process.env.GH_ACCEL_CA_PASS ?? 'dshrelay'
 let mitmServer = null
 
 function ensureMitmServer() {

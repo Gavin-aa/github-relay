@@ -1,5 +1,5 @@
 ﻿# 看门狗：每 5 分钟由计划任务调用，只在服务不在时拉起
-$root = 'D:\thinking\dsh\github-relay'
+$root = $PSScriptRoot
 $logFile = Join-Path $root 'watchdog.log'
 $node = 'C:\Program Files\nodejs\node.exe'
 function Log($m) { Add-Content -Path $logFile -Value ("[{0}] {1}" -f (Get-Date -Format 'MM-dd HH:mm:ss'), $m) -Encoding UTF8 }

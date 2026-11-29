@@ -120,7 +120,7 @@ relay.mjs ──► pool.mjs ──► dns.mjs ──► log.mjs
 
 ```powershell
 # 起服务（前台调试）
-cd D:\thinking\dsh\github-relay
+cd <项目目录>
 node relay.mjs
 
 # 跑全部测试（38 个，约 8 秒；不需要停服务）
@@ -140,7 +140,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 `--stats` 输出示例（真实运行结果）：
 
 ```
-relay.jsonl: D:\thinking\dsh\github-relay\relay.jsonl
+relay.jsonl: <项目目录>\relay.jsonl
 事件 39 条   时间 2026-11-29T04:44:37.446Z → 2026-11-29T04:46:43.809Z
 
 成功率
@@ -175,7 +175,7 @@ JSONL 每行固定字段：`ts / kind / host / ip / ms / ok / reason`，
 ```powershell
 netstat -ano | Select-String '127.0.0.1:443\s+.*LISTENING'   # TCP 443
 netstat -ano -p UDP | Select-String '127.0.0.1:53'          # UDP 53
-Get-Content D:\thinking\dsh\github-relay\relay.log -Tail 20
+Get-Content <项目目录>\relay.log -Tail 20
 ```
 
 - 两个都没有 → 进程没起或起来了又崩了。看 `relay.log` 末尾有没有
@@ -249,7 +249,7 @@ curl.exe -sS --ssl-no-revoke -o NUL -w "%{http_code}\n" --resolve "codeload.gith
 ```powershell
 Get-ChildItem Cert:\CurrentUser\Root | Where-Object { $_.Subject -like '*DSH Relay Local CA*' } |
   Select-Object Subject, Thumbprint, NotAfter
-Get-Content D:\thinking\dsh\github-relay\relay.log -Tail 50 | Select-String 'mitm'
+Get-Content <项目目录>\relay.log -Tail 50 | Select-String 'mitm'
 ```
 
 - 没有 CA → `raw` 一定失败（本地证书不被信任）。重装：`setup-certs.ps1`，或
@@ -266,7 +266,7 @@ Get-Content D:\thinking\dsh\github-relay\relay.log -Tail 50 | Select-String 'mit
 
 ```powershell
 # 1) 一键卸载：停进程 → DNS 回退 223.5.5.5,119.29.29.29 → 删计划任务 → 问是否删 CA
-powershell -NoProfile -ExecutionPolicy Bypass -File D:\thinking\dsh\github-relay\uninstall.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File <项目目录>\uninstall.ps1
 
 # 2) 万一 uninstall.ps1 没跑成（比如没提权）：至少把 DNS 拨回去，否则 GitHub 会解析到没人监听的 127.0.0.1
 Set-DnsClientServerAddress -InterfaceAlias WLAN -ServerAddresses 223.5.5.5,119.29.29.29; Clear-DnsClientCache
