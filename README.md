@@ -272,7 +272,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\thinking\dsh\github-relay
 Set-DnsClientServerAddress -InterfaceAlias WLAN -ServerAddresses 223.5.5.5,119.29.29.29; Clear-DnsClientCache
 
 # 3) 顺手把本地 CA 拆掉（不影响别的证书；移除后 raw.githubusercontent.com 立即不可用）
-Get-ChildItem Cert:\CurrentUser\Root | Where-Object { $_.Subject -like '*DSH Relay Local CA*' } | Remove-Item -Force
+Get-ChildItem Cert:\CurrentUser\Root | Where-Object { $_.Subject -like '*DSH Relay Local CA*' } | ForEach-Object { Remove-Item -Path $_.PSPath -Force }
 ```
 
 `uninstall.ps1` 的顺序（与 `install.ps1` 对称）：
@@ -311,7 +311,7 @@ Get-ChildItem Cert:\CurrentUser\Root | Where-Object { $_.Subject -like '*DSH Rel
 .\relayctl.ps1             # → 9 证书管理 → 2 移除 CA
 
 # C. 手动
-Get-ChildItem Cert:\CurrentUser\Root | Where-Object { $_.Subject -like '*DSH Relay Local CA*' } | Remove-Item -Force
+Get-ChildItem Cert:\CurrentUser\Root | Where-Object { $_.Subject -like '*DSH Relay Local CA*' } | ForEach-Object { Remove-Item -Path $_.PSPath -Force }
 ```
 
 删完用这条确认（应当没有输出）：
