@@ -1,0 +1,24 @@
+name: test
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: syntax check
+        run: |
+          node --check relay.mjs
+          node --check pool.mjs
+          node --check dns.mjs
+          node --check mitm.mjs
+          node --check log.mjs
+      - name: unit and integration tests
+        run: node --test "tests/*.test.mjs"

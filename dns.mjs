@@ -205,7 +205,7 @@ function startDnsServer({ mitmHosts = new Set() } = {}) {
       try { udp.send(answer, rinfo.port, rinfo.address) } catch {}
       return
     }
-    if (wanted(host)) {
+    if (wanted(host) && host !== 'ssh.github.com') {
       if (question.type !== 1) {
         // AAAA 直接回空，让客户端老实走 A（IPv6 到 GitHub 这段实测应用层不通）
         const answer = dnsBuildResponse(msg, question, [])

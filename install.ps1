@@ -1,4 +1,4 @@
-﻿# GitHub 加速器中继 —— 安装/启动脚本（与 uninstall.ps1 对称）
+# GitHub 加速器中继 —— 安装/启动脚本（与 uninstall.ps1 对称）
 #
 # 做的事（按顺序）：
 #   1) 检查管理员权限、node 与各模块语法（坏代码不许注册成开机自启）
@@ -72,18 +72,35 @@ function Register-Tasks($node) {
 
   $act = New-ScheduledTaskAction -Execute $node -Argument 'relay.mjs' -WorkingDirectory $root
   $trg = New-ScheduledTaskTrigger -AtLogOn
-  Register-ScheduledTask -TaskName $TASK_AUTOSTART -Action $act -Trigger $trg -Settings $set -RunLevel Highest -Force | Out-Null
+  Register-ScheduledTask -TaskName $TASK_AUTOSTART -Action $act -Trigger $trg -Settings $set -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+  # 注册后必须校验：以前这里不检查返回值，结果任务没建成照样写"已注册"，
+  # 直到用户重启才发现没自启（实测踩过）。
+  if (-not (Get-ScheduledTask -TaskName $TASK_AUTOSTART -ErrorAction SilentlyContinue)) {
+    throw "计划任务 $TASK_AUTOSTART 注册后不存在"
+  }
   Log "已注册计划任务 $TASK_AUTOSTART（登录自启，最高权限）"
 
   $wact = New-ScheduledTaskAction -Execute 'powershell.exe' `
     -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $root 'watchdog.ps1') + '"')
-  # -Once + 重复间隔：部分 Windows 版本要求显式给 -RepetitionDuration，这里直接构造 Repetition，
-  # 避免 "参数集不完整" 报错（relayctl.ps1 里那条四参数写法在某些系统上会失败）。
-  $base = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1)
-  $base.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) `
-      -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration ([TimeSpan]::MaxValue)).Repetition
-  Register-ScheduledTask -TaskName $TASK_WATCHDOG -Action $wact -Trigger $base -Settings $set -RunLevel Highest -Force | Out-Null
-  Log "已注册计划任务 $TASK_WATCHDOG（每 5 分钟检查一次，挂了自动拉起）"
+  # 每 5 分钟重复。注意：不能用 [TimeSpan]::MaxValue —— 它会被序列化成
+  # P99999999DT23H59M59S，超出任务 XML 允许范围，注册直接失败（报"值格式错误"）。
+  # 这里用 3650 天；若某些系统仍不接受时长，则退回"无限重复"。
+  $registered = $false
+  try {
+    $trgW = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
+      -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+    Register-ScheduledTask -TaskName $TASK_WATCHDOG -Action $wact -Trigger $trgW -Settings $set -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+    $registered = $true
+  } catch {
+    Log ('带时长注册看门狗失败：' + $_.Exception.Message + '，改用无限重复')
+    $trgW = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    Register-ScheduledTask -TaskName $TASK_WATCHDOG -Action $wact -Trigger $trgW -Settings $set -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+    $registered = $true
+  }
+  $watchdog = Get-ScheduledTask -TaskName $TASK_WATCHDOG -ErrorAction SilentlyContinue
+  if (-not $watchdog) { throw "计划任务 $TASK_WATCHDOG 注册后不存在" }
+  $info = Get-ScheduledTaskInfo -TaskName $TASK_WATCHDOG -ErrorAction SilentlyContinue
+  Log ("已注册计划任务 $TASK_WATCHDOG（每 5 分钟，State=" + $watchdog.State + "，下次=" + $info.NextRunTime + "）")
 }
 
 function Start-Relay($node) {
