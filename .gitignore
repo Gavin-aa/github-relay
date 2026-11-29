@@ -1,0 +1,15 @@
+# 本机凭据与运行产物，绝不入库
+certs/
+*.pfx
+*.cer
+*.log
+*.jsonl
+relay-ips.json
+.backup/
+_asset*
+_diag*
+_mitm*
+_selftest*
+install.log
+uninstall.log
+node_modules/
