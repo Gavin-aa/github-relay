@@ -13,3 +13,4 @@ _selftest*
 install.log
 uninstall.log
 node_modules/
+*.bak-*
