@@ -23,15 +23,31 @@ $dnsNames = @(
   'raw.githubusercontent.com',
   '*.githubusercontent.com',
   'gist.github.com',
-  'gist.githubusercontent.com'
+  'gist.githubusercontent.com',
+  # GitHub 主站：封锁是按 SNI 打的，只有本地终止 TLS 才能把 SNI 换掉，
+  # 所以这张叶子证书必须覆盖 github.com 全域（含 assets 域）。
+  'github.com',
+  'www.github.com',
+  '*.github.com',
+  'github.githubassets.com',
+  '*.githubassets.com',
+  'alive.github.com',
+  'avatars.githubusercontent.com',
+  'codeload.github.com'
 )
-$existingLeaf = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=raw.githubusercontent.com' -and $_.HasPrivateKey } | Select-Object -First 1
+$leafSubject = 'CN=DSH Relay MITM'
+# 复用条件：Subject 对、有私钥、且 SAN 里确实已经有 github.com（否则旧证书不能 MITM 主站）
+$existingLeaf = Get-ChildItem Cert:\CurrentUser\My |
+  Where-Object {
+    $_.Subject -eq $leafSubject -and $_.HasPrivateKey -and
+    ($_.DnsNameList.Unicode -contains 'github.com')
+  } | Select-Object -First 1
 if ($existingLeaf) {
   Write-Output "复用已存在的叶子证书: $($existingLeaf.Thumbprint)"
   $leaf = $existingLeaf
 } else {
   $leaf = New-SelfSignedCertificate `
-    -Subject 'CN=raw.githubusercontent.com' `
+    -Subject $leafSubject `
     -DnsName $dnsNames `
     -Signer $ca `
     -KeyAlgorithm RSA -KeyLength 2048 `
@@ -44,9 +60,11 @@ if ($existingLeaf) {
 }
 
 # 导出私钥 PFX（node 直接吃 pfx）
-$pwd = ConvertTo-SecureString -String 'dshrelay' -Force -AsPlainText
+# 注意：变量不能叫 $pwd —— 它是 PowerShell 的自动变量（当前目录），赋值会被吞掉，
+# 结果 -Password 收到一个 PathInfo，导出直接失败（历史上就踩过，PFX 一直是旧的）。
+$pfxPass = ConvertTo-SecureString -String 'dshrelay' -Force -AsPlainText
 $pfxPath = Join-Path $dir 'mitm.pfx'
-Export-PfxCertificate -Cert $leaf -FilePath $pfxPath -Password $pwd | Out-Null
+Export-PfxCertificate -Cert $leaf -FilePath $pfxPath -Password $pfxPass | Out-Null
 Write-Output "PFX: $pfxPath ($((Get-Item $pfxPath).Length) bytes)"
 
 # 装 CA 到当前用户「受信任的根证书颁发机构」

@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 
 import {
   pickNext, poolFor, hedgeWidthFor, costOf, noteSuccess, noteFailure,
-  getStat, isEjected, stats, preferred, throughput, SEED_IPS,
+  getStat, isEjected, stats, preferred, throughput, SEED_IPS, knownGoodIps,
 } from '../pool.mjs'
 
 beforeEach(() => {
@@ -149,5 +149,8 @@ test('poolFor：种子永远在池里，与校验结果/扫描结果去重合并
   for (const ip of seeds) assert.ok(pool.includes(ip), `种子 ${ip} 必须在池里`)
   assert.ok(pool.includes('9.9.9.9'), '校验通过的候选也要在')
   assert.equal(new Set(pool).size, pool.length, '不得有重复')
-  assert.equal(poolFor('github.com', seeds).length, seeds.length, '重复灌种子不应放大池子')
+  // 池子 = 种子 ∪ 校验结果 ∪ 曾经成功过的端点（relay-known.json 里的，跨重启保留）
+  // 断言的是「不放大、不重复」这个不变量，而不是写死长度 —— 后者会被本机缓存文件带偏
+  const expected = new Set([...seeds, ...knownGoodIps('github.com')])
+  assert.equal(poolFor('github.com', seeds).length, expected.size, '重复灌种子不应放大池子')
 })

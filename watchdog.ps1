@@ -27,7 +27,8 @@ if ($listener) {
   $uptime = (Get-Date) - $proc.StartTime
   if ($uptime.TotalHours -lt $maxUptimeHours) { exit 0 }
   $active = Get-ActiveClients
-  if ($active -gt 0) {
+  $forceFile = Join-Path $PSScriptRoot '.force-restart'
+  if ($active -gt 0 -and -not (Test-Path $forceFile)) {
     Log ("中继已运行 {0:N1} 小时，但当前有 {1} 条连接在用，本轮不重启" -f $uptime.TotalHours, $active)
     exit 0
   }

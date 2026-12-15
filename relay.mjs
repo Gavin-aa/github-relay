@@ -34,15 +34,17 @@ import net from 'node:net'
 import { appendFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-import { log, debug, event, LOG_FILE, enableEvents, printStats } from './log.mjs'
-import { resolveA, wanted, startDnsServer, RELAY_ALL } from './dns.mjs'
+import { log, debug, stamp, event, LOG_FILE, enableEvents, printStats } from './log.mjs'
+import { resolveA, wanted, startDnsServer, RELAY_ALL, HIJACK_ADDRESSES } from './dns.mjs'
 import {
   BLOCKED_SNI, blockedConfirmed, WARMUP_HOSTS, IDLE_TIMEOUT_MS, MAX_HELLO_BYTES,
   LISTEN_HOST, LISTEN_PORT,
-  resolveValidated, refreshEndpoints, poolFor, hedgedConnect, penalize, reward,
+  resolveValidated, refreshEndpoints, poolFor, hedgedConnect, connectTiered, snapshot, cachedIps,
+  sniLooksBlocked, SEED_IPS,
+  penalize, reward, startHealthProbes,
   discoverRanges, refreshCommunityIps, probeThroughputAll, scheduleThroughput,
 } from './pool.mjs'
-import { helloInfo, MITM_HOSTS, ensureMitmServer } from './mitm.mjs'
+import { helloInfo, MITM_HOSTS, ensureMitmServer, shouldMitm, touchCellProbes } from './mitm.mjs'
 
 function handle(socket) {
   socket.setTimeout(IDLE_TIMEOUT_MS)
@@ -125,17 +127,24 @@ function handle(socket) {
     // 改了 SNI（哪怕只是换长度不同的同名域）客户端会直接 SEC_E_DECRYPT_FAILURE。
     wireBuf = pending
 
-    // SNI 被阻断、但有可用别名的域名：交给 MITM 层（本地终止 TLS → 别名 SNI 连上游）
+    // SNI 被针对性阻断时交给 MITM 层（本地终止 TLS → 用别名 SNI 连上游）。
+    // github.com 不是无条件 MITM：真名通的时候仍走字节透传，保留 h2 与端到端 TLS；
+    // 只有探针实测「全线失败」才切过来，开窗后自动切回去。
     if (MITM_HOSTS.has(currentHost)) {
-      const server = ensureMitmServer()
-      if (server) {
-        try { socket.unshift(pending) } catch {}
-        socket.pause()
-        socket.removeAllListeners('data')
-        socket.removeAllListeners('timeout')
-        done = true
-        server.emit('connection', socket)
-        return
+      const quickPool = poolFor(currentRoute, cachedIps(currentRoute) ?? (SEED_IPS[currentRoute] ?? []))
+      const sniBlocked = sniLooksBlocked(currentRoute, quickPool)
+      if (shouldMitm(currentHost, sniBlocked)) {
+        touchCellProbes() // 走 MITM 的期间才让「IP×SNI 组合探针」在后台跑
+        const server = ensureMitmServer()
+        if (server) {
+          try { socket.unshift(pending) } catch {}
+          socket.pause()
+          socket.removeAllListeners('data')
+          socket.removeAllListeners('timeout')
+          done = true
+          server.emit('connection', socket)
+          return
+        }
       }
     }
 
@@ -157,12 +166,39 @@ function handle(socket) {
 
     const pool = isGithub ? poolFor(currentRoute, baseIps) : baseIps
 
+    /*
+     * 取点策略三档（RELAY_SMART）：
+     *   on     —— 用 health.mjs 的打分排序 + 分级全并发（新算法）
+     *   shadow —— 照旧用 hedgedConnect，但同时算出「如果按分数排会选谁」并记进日志，
+     *              用真实结果对照几天，确认分数没排歪再切换（默认）
+     *   off    —— 完全回到旧行为
+     */
+    const smartMode = (process.env.RELAY_SMART ?? 'on').toLowerCase()
+
     let conn
+    let shadowNote = ''
     try {
-      conn = await hedgedConnect(currentRoute, pool, wireBuf)
+      if (smartMode === 'off') {
+        conn = await hedgedConnect(currentRoute, pool, wireBuf)
+      } else if (smartMode === 'on') {
+        conn = await connectTiered(currentRoute, pool, wireBuf)
+      } else {
+        try {
+          const top = snapshot(currentRoute, pool, 3)
+          shadowNote = `预测前3=${top.map(s => `${s.ip}(${s.score.toFixed(2)})`).join(' ')}`
+        } catch { /* 打分只是旁路，绝不能影响转发 */ }
+        conn = await hedgedConnect(currentRoute, pool, wireBuf)
+      }
     } catch (error) {
+      if (smartMode === 'shadow') log(`shadow ${currentRoute} 全灭，${shadowNote || '（无排名）'}`)
       refreshEndpoints(currentRoute, currentHost)
       return abort(`${currentHost}: ${error.message}（候选 ${pool.length} 个）`)
+    }
+    if (smartMode === 'shadow' && shadowNote) {
+      try {
+        const top = snapshot(currentRoute, pool, 3).map(s => s.ip)
+        log(`shadow ${currentRoute} 实际=${conn.ip} ${top.includes(conn.ip) ? '命中前3' : '不在前3'}；${shadowNote}`)
+      } catch { /* 旁路失败不影响转发 */ }
     }
     if (done) { try { conn.socket.destroy() } catch {} ; return }
 
@@ -243,18 +279,33 @@ if (runAsScript && !process.argv.includes('--stats')) {
   process.on('unhandledRejection', (reason) => log(`unhandledRejection: ${reason?.stack ?? reason}`))
   // 正常/主动退出要留痕，否则下次只能看到「进程不见了」却不知道为什么
   process.on('exit', (code) => {
-    try { appendFileSync(LOG_FILE, `[${new Date().toISOString()}] process exit code=${code} pid=${process.pid}\n`) } catch {}
+    try { appendFileSync(LOG_FILE, `[${stamp()}] process exit code=${code} pid=${process.pid}\n`) } catch {}
   })
 
-  const server = net.createServer({ allowHalfOpen: false }, handle)
+  /*
+   * 监听回环上的多个地址。
+   *
+   * 只监听 127.0.0.1 会踩一个很隐蔽的坑：浏览器会把发往同一 IP 的 HTTP/2 连接合并
+   * （connection coalescing），于是 github.com 的页面请求被塞进一条为 collector.github.com
+   * 建好的连接；中继按 SNI 转发到 collector 的虚拟主机，边缘返回 text/plain 的 "OK"，
+   * 浏览器页面就只剩一个 OK（现场已复现：collector SNI + Host: github.com → 200 "OK"）。
+   * DNS 侧给每个域名分配不同回环地址，这里把整段都监听上。
+   */
+  const bindAddresses = [LISTEN_HOST, ...HIJACK_ADDRESSES]
+  const listening = []
+  await Promise.all(bindAddresses.map(address => new Promise((resolve) => {
+    const server = net.createServer({ allowHalfOpen: false }, handle)
+    server.on('error', (error) => {
+      log(`listen ${address}:${LISTEN_PORT} failed: ${error.code ?? error.message}`)
+      // 主地址失败才算致命；附加回环地址失败最多让浏览器又去合并连接，不该整进程退出
+      if (address === LISTEN_HOST) process.exit(1)
+      resolve(false)
+    })
+    server.listen(LISTEN_PORT, address, () => { listening.push({ address, server }); resolve(true) })
+  })))
+  log(`listening on ${LISTEN_PORT} @ ${listening.length}/${bindAddresses.length} 个回环地址 (relay all: ${RELAY_ALL})`)
 
-  server.on('error', (error) => {
-    log(`listen ${LISTEN_HOST}:${LISTEN_PORT} failed: ${error.code ?? error.message}`)
-    process.exit(1)
-  })
-
-  server.listen(LISTEN_PORT, LISTEN_HOST, () => {
-    log(`listening on ${LISTEN_HOST}:${LISTEN_PORT} (relay all: ${RELAY_ALL})`)
+  {
     // 预热 + 定期刷新：让握手路径永远命中缓存，而不是每条新连接都等一遍校验
     for (const host of WARMUP_HOSTS) refreshEndpoints(host)
     setInterval(() => { for (const host of WARMUP_HOSTS) refreshEndpoints(host) }, 8 * 60_000)
@@ -267,12 +318,20 @@ if (runAsScript && !process.argv.includes('--stats')) {
     setInterval(() => { void refreshCommunityIps() }, 30 * 60_000)
     // DNS 层：GitHub 域名统一回 127.0.0.1，替代那 870 行静态 hosts；IP 优选仍留在中继里做
     try { startDnsServer({ mitmHosts: MITM_HOSTS }) } catch (error) { log(`DNS 启动失败：${error.message}`) }
+    log(`取点策略：${(process.env.RELAY_SMART ?? 'on').toLowerCase()}（RELAY_SMART=on|shadow|off）`)
+    // 主动健康探测：默认只探 github.com（其余域名靠真实流量喂分），成本固定，与浏览器开多少连接无关
+    const probeHosts = (process.env.RELAY_PROBE_HOSTS ?? 'github.com').split(',').map(s => s.trim()).filter(Boolean)
+    startHealthProbes({ hosts: probeHosts, poolGetter: (host) => poolFor(host, cachedIps(host) ?? []) })
     // 吞吐量探测：clone/tarball 这类大流量按实测速度择优，而不是只看首字节
     // 吞吐探测：带抖动的自我调度，避免每轮所有 IP 同时被探（PCP 里"随机化探测时刻"）
     setTimeout(() => { void probeThroughputAll(); scheduleThroughput() }, 30_000)
-  })
+  }
 
   for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.on(signal, () => { log(`${signal}: shutting down`); server.close(() => process.exit(0)) })
+    process.on(signal, () => {
+      log(`${signal}: shutting down`)
+      for (const { server } of listening) { try { server.close() } catch {} }
+      process.exit(0)
+    })
   }
 }

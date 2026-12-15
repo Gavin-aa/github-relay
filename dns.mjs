@@ -37,6 +37,61 @@ function wanted(host) {
   return GITHUB_SUFFIXES.some(s => h === s || h.endsWith('.' + s))
 }
 
+/**
+ * 每个 GitHub 域名分配一个固定的回环地址（127.0.1.2 起，127.0.0.1 留给中继自身）。
+ *
+ * 为什么必须用不同地址：浏览器会把发往「同一 IP:端口」且证书同时覆盖两个域名的
+ * HTTP/2 连接合并（connection coalescing，以及边缘下发的 ORIGIN 帧）。我们原先把
+ * 所有 GitHub 域名都答成 127.0.0.1，于是 github.com 的**页面请求**会被塞进一条
+ * 原本为 collector.github.com 建立的连接；中继按 SNI 转发（这是字节透传唯一的依据），
+ * 字节就落到 collector 的虚拟主机上，边缘回一个 Content-Type: text/plain 的 "OK"，
+ * 浏览器页面只剩一个 OK。
+ *
+ * 现场复现（2026-12-14）：140.82.113.21 + SNI collector.github.com + Host: github.com
+ *   → HTTP/1.1 200 OK, Content-Type: text/plain, body "OK"
+ * 这与用户看到的症状完全一致；而 curl（不合并连接）始终正常。
+ *
+ * 换成不同回环地址后，同 IP 这个前提不成立，浏览器就不会把跨域名请求合并进来。
+ */
+const HIJACK_BASE = 2
+const HIJACK_SPAN = 40          // 127.0.1.2 ~ 127.0.1.41（避开单测夹具用的 127.0.0.x）
+const HIJACK_ADDRESSES = Array.from({ length: HIJACK_SPAN }, (_, i) => `127.0.1.${HIJACK_BASE + i}`)
+
+/**
+ * 常用域名按固定顺序各占一格，保证它们之间绝不撞地址；其余域名哈希到剩下的槽位。
+ *
+ * 只用哈希会有碰撞（第一版就把 raw.githubusercontent.com 和 github.githubassets.com
+ * 撞到了同一个地址，而这一对恰好都会被合并）。碰撞等于回到老毛病，所以常用域名必须互斥。
+ */
+const HIJACK_KNOWN = [
+  'github.com',
+  'api.github.com',
+  'github.githubassets.com',
+  'raw.githubusercontent.com',
+  'codeload.github.com',
+  'avatars.githubusercontent.com',
+  'objects.githubusercontent.com',
+  'gist.github.com',
+  'gist.githubusercontent.com',
+  'collector.github.com',
+  'alive.github.com',
+  'release-assets.githubusercontent.com',
+  'user-images.githubusercontent.com',
+  'camo.githubusercontent.com',
+  'github-cloud.s3.amazonaws.com',
+  'ghcr.io',
+]
+
+function hijackAddress(host) {
+  const key = String(host).toLowerCase()
+  const idx = HIJACK_KNOWN.indexOf(key)
+  if (idx >= 0) return `127.0.1.${HIJACK_BASE + idx}`
+  let h = 0
+  for (let i = 0; i < key.length; i += 1) h = (h * 31 + key.charCodeAt(i)) >>> 0
+  const free = Math.max(1, HIJACK_SPAN - HIJACK_KNOWN.length)
+  return `127.0.1.${HIJACK_BASE + HIJACK_KNOWN.length + (h % free)}`
+}
+
 /* ------------------------------------------------------------------ *
  * 极简 DNS A 记录查询（UDP，无第三方依赖）
  * ------------------------------------------------------------------ */
@@ -201,7 +256,7 @@ function startDnsServer({ mitmHosts = new Set() } = {}) {
     const host = question.name
 
     if (mitmHosts.has(host) && question.type === 1) {
-      const answer = dnsBuildResponse(msg, question, ['127.0.0.1'])
+      const answer = dnsBuildResponse(msg, question, [hijackAddress(host)])
       try { udp.send(answer, rinfo.port, rinfo.address) } catch {}
       return
     }
@@ -214,7 +269,9 @@ function startDnsServer({ mitmHosts = new Set() } = {}) {
       }
       // 实测对比：让客户端直连 DNS 选出的美国边缘 1.75s；把请求交回中继，由中继按健康度
       // 选 IP 并可在握手阶段换路，只要 0.7s。所以这里统一回环地址，IP 优选留在中继里。
-      const answer = dnsBuildResponse(msg, question, ['127.0.0.1'])
+      // 注意：每个域名用**不同**的回环地址，否则浏览器会把跨域名的请求合并到同一条连接上
+      // （见 hijackAddress 的注释），按 SNI 转发的中继就会把页面请求送到错误的虚拟主机。
+      const answer = dnsBuildResponse(msg, question, [hijackAddress(host)])
       try { udp.send(answer, rinfo.port, rinfo.address) } catch {}
       return
     }
@@ -234,5 +291,5 @@ function startDnsServer({ mitmHosts = new Set() } = {}) {
 export {
   DNS_SERVERS, RELAY_ALL, GITHUB_SUFFIXES, wanted,
   buildQuery, skipName, parseAnswers, queryOnce, queryDoh, resolveA,
-  dnsParseQuestion, dnsBuildResponse, startDnsServer,
+  dnsParseQuestion, dnsBuildResponse, startDnsServer, hijackAddress, HIJACK_ADDRESSES, HIJACK_SPAN,
 }

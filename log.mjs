@@ -20,13 +20,23 @@ import { dirname, join } from 'node:path'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const LOG_FILE = join(HERE, 'relay.log')
 
+/* 日志时间戳统一写北京时间（UTC+8）。
+   toISOString() 永远是 UTC，所以文件和界面里看上去总比实际早 8 小时。
+   这里不依赖机器时区：对 UTC 毫秒加 8 小时，再用 getUTC* 取各字段。 */
+function stamp(d = new Date()) {
+  const t = new Date(d.getTime() + 8 * 3600 * 1000)
+  const p = (n, w = 2) => String(n).padStart(w, '0')
+  return `${t.getUTCFullYear()}-${p(t.getUTCMonth() + 1)}-${p(t.getUTCDate())} ` +
+    `${p(t.getUTCHours())}:${p(t.getUTCMinutes())}:${p(t.getUTCSeconds())}.${p(t.getUTCMilliseconds(), 3)}`
+}
+
 let LOG_BOM_READY = false
 function log(line) {
   if (!LOG_BOM_READY) {
     LOG_BOM_READY = true
     try { if (!existsSync(LOG_FILE)) appendFileSync(LOG_FILE, '\uFEFF') } catch {}
   }
-  const text = `[${new Date().toISOString()}] ${line}`
+  const text = `[${stamp()}] ${line}`
   try { appendFileSync(LOG_FILE, text + '\n') } catch { /* 日志写失败不影响转发 */ }
   process.stdout.write(text + '\n')
 }
@@ -156,4 +166,4 @@ function printStats(file = JSONL_FILE) {
   return s
 }
 
-export { log, debug, HERE, LOG_FILE, JSONL_FILE, event, enableEvents, buildStats, printStats }
+export { log, debug, stamp, HERE, LOG_FILE, JSONL_FILE, event, enableEvents, buildStats, printStats }

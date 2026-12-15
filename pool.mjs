@@ -8,7 +8,8 @@
  *   · 建连：Happy Eyeballs 式错峰对冲（300ms 加一路，判据是"收到 ServerHello"）
  *   · 后台任务：段扫描 / 社区清单刷新 / 吞吐探测
  *
- * 依赖：log.mjs（日志）、dns.mjs（resolveA）。不依赖 relay.mjs（entry），也不依赖
+ * 依赖：log.mjs（日志）、dns.mjs（resolveA）、sources.mjs（多解析器/社区清单/段推导）、
+ * health.mjs（健康打分）。不依赖 relay.mjs（entry），也不依赖
  * mitm.mjs —— 依赖方向单向，不会形成循环 import。
  */
 
@@ -19,6 +20,8 @@ import { join } from 'node:path'
 
 import { log, debug, event, HERE } from './log.mjs'
 import { resolveA } from './dns.mjs'
+import { resolveAll, loadCommunity as loadCommunitySources, deriveRanges } from './sources.mjs'
+import { recordOutcome, rankCandidates, classify, ageOf, scoreOf, snapshot } from './health.mjs'
 
 const LISTEN_HOST = '127.0.0.1'
 const LISTEN_PORT = 443
@@ -78,6 +81,10 @@ const SEED_IPS = {
     '185.199.111.133', '185.199.108.133',
   ],
   'gist.github.com': ['140.82.113.3', '20.205.243.166', '20.205.243.168'],
+  // raw 真名被 SNI 阻断，只能走 MITM + 别名 SNI。以前这里没种子：池子全靠 11-26 的旧缓存
+  // （只剩 1 个 IP），乘以 2 个别名 = 2 组，那对组合一被 RST 整个 raw 就全灭
+  // （15:23 实测连续 6/6 失败，日志「已试 2/2 组」）。和 objects/avatars 同一个 Fastly 边缘组。
+  'raw.githubusercontent.com': ['185.199.108.133', '185.199.109.133', '185.199.110.133', '185.199.111.133'],
   'objects.githubusercontent.com': ['185.199.108.133', '185.199.109.133'],
   'avatars.githubusercontent.com': ['185.199.108.133', '185.199.109.133'],
   'github.githubassets.com': ['185.199.108.215', '185.199.111.215'],
@@ -102,6 +109,49 @@ const DEFAULT_RULE = { path: '/', ok: s => s >= 200 && s < 500 }
 
 let validatedCache = {}
 try { validatedCache = JSON.parse(readFileSync(IP_CACHE_FILE, 'utf8')) } catch { /* 首次运行 */ }
+
+/**
+ * 曾经成功过的端点（跨重启保留）。
+ *
+ * 为什么需要它：validatedCache 只存「最近一次校验通过的那几个」。实测过一次坏窗口里
+ * 校验结果是 1/14 valid，缓存就被冲成 1 个 IP，进程一重启，其余 13 个明明能用过的
+ * IP 全被忘了 —— 而其中往往就有当时唯一活着的那台（现场：只剩 4.149.173.80 能用，
+ * 但它不在池子里，于是全灭）。所以「用过且成功过」这件事必须单独记，且不受校验结果覆盖。
+ */
+const KNOWN_GOOD_FILE = join(HERE, 'relay-known.json')
+const KNOWN_GOOD_MAX_PER_HOST = 40
+let knownGood = {}
+try { knownGood = JSON.parse(readFileSync(KNOWN_GOOD_FILE, 'utf8')) } catch { /* 首次运行 */ }
+let knownDirty = false
+let knownSaveTimer = null
+
+function scheduleKnownSave() {
+  knownDirty = true
+  if (knownSaveTimer) return
+  knownSaveTimer = setTimeout(() => {
+    knownSaveTimer = null
+    if (!knownDirty) return
+    knownDirty = false
+    try { writeFileSync(KNOWN_GOOD_FILE, JSON.stringify(knownGood, null, 2)) } catch { /* 写失败不影响转发 */ }
+  }, 10_000)
+  if (typeof knownSaveTimer.unref === 'function') knownSaveTimer.unref()
+}
+
+function noteKnownGood(host, ip) {
+  const key = String(host).toLowerCase()
+  const bucket = knownGood[key] ?? {}
+  bucket[ip] = { at: Date.now(), n: (bucket[ip]?.n ?? 0) + 1 }
+  const kept = Object.entries(bucket).sort((a, b) => b[1].at - a[1].at).slice(0, KNOWN_GOOD_MAX_PER_HOST)
+  knownGood[key] = Object.fromEntries(kept)
+  scheduleKnownSave()
+}
+
+/** 某域名曾经成功过的端点（最近成功过的在前） */
+function knownGoodIps(host) {
+  const bucket = knownGood[String(host).toLowerCase()]
+  if (!bucket) return []
+  return Object.entries(bucket).sort((a, b) => b[1].at - a[1].at).map(([ip]) => ip)
+}
 
 function saveCache() {
   try { writeFileSync(IP_CACHE_FILE, JSON.stringify(validatedCache, null, 2)) } catch { /* 缓存写失败不影响转发 */ }
@@ -144,25 +194,22 @@ function validateEndpoint(host, ip) {
 }
 
 /* 社区维护的 GitHub IP 清单（GitHub520，无需访问 GitHub 即可取到） */
-const COMMUNITY_URL = 'https://raw.hellogithub.com/hosts.json'
 let communityMap = null
 let communityPromise = null
 
+/**
+ * 社区清单：原来是单个 hellogithub hosts.json，现在合并 sources.mjs 的三个源
+ * （hellogithub 的 json + hosts 文本、GitLab 的 ineo6/hosts 镜像），任一源失败不影响其它。
+ * 这些 IP 只是"待测候选"，必须过 validateEndpoint 才能进池。
+ */
 async function loadCommunity() {
   try {
-    const response = await fetch(COMMUNITY_URL, { signal: AbortSignal.timeout(12_000) })
-    if (!response.ok) return new Map()
-    const pairs = await response.json()
-    const map = new Map()
-    for (const entry of pairs) {
-      if (!Array.isArray(entry) || entry.length < 2) continue
-      const [ip, hostname] = entry
-      const key = String(hostname).toLowerCase()
-      const list = map.get(key) ?? []
-      if (!list.includes(ip)) list.push(ip)
-      map.set(key, list)
+    const { map, sources } = await loadCommunitySources({ timeoutMs: 10_000 })
+    const useful = sources.filter(s => s.ok && s.count > 0)
+    log(`community list loaded: ${map.size} hosts（${useful.length}/${sources.length} 源有效）`)
+    for (const s of sources) {
+      if (!s.ok || s.count === 0) log(`community 源无贡献：${s.url} ${s.error ?? 'count=0'}`)
     }
-    log(`community list loaded: ${map.size} hosts`)
     return map
   } catch (error) {
     log(`community list unavailable: ${error.message}`)
@@ -192,7 +239,13 @@ async function validateAndStore(host, originalHost) {
   const key = host.toLowerCase()
   const community = await ensureCommunity()
 
-  const fromDns = await resolveA(key)
+  // 多解析器 + DoH 一起问：不同递归/地域返回的边缘 IP 往往不一样，这是扩池最便宜的一步。
+  // 只等 4s，超时就当没解析出东西（绝不能把浏览器握手卡在这里）。
+  const resolved = await resolveAll(key, { timeoutMs: 4000 }).catch(error => {
+    log(`多解析器失败 ${key}：${error.message}`)
+    return { ips: [], errors: [] }
+  })
+  const fromDns = resolved.ips ?? []
   const candidates = [...new Set([
     ...(SEED_IPS[key] ?? []),
     ...(community.get(key) ?? []),
@@ -308,6 +361,7 @@ function noteSuccess(host, ip, ms) {
   entry.fails = 0
   entry.ejectedUntil = 0
   entry.lastOk = Date.now()
+  noteKnownGood(host, ip)
   preferred.set(host, { ip, at: Date.now() })
 }
 
@@ -511,6 +565,282 @@ function hedgedConnect(host, pool, payload) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 分级抢连（health.mjs 打分驱动）
+ *
+ * 与 hedgedConnect 的区别：hedgedConnect 是「按 300ms 错峰一个一个加」，
+ * 池子比预算大时后面的候选永远轮不到。这里改成按健康分排序后**分级全并发**：
+ * 第一级只放 3 路（健康分最高的 3 个），一级一级往下掉。
+ * 正常情况第一级就中，一条连接只发 3 个 SYN（旧算法最多 16 个）。
+ * ------------------------------------------------------------------ */
+
+/** 同时在途的上游尝试上限：防止浏览器一开页就喷出几百个 SYN（自己触发 QoS） */
+const MAX_INFLIGHT = Number(process.env.RELAY_MAX_INFLIGHT ?? 24)
+let attemptInflight = 0
+
+/** 每一级给多长预算；总预算 ≈ 3.9s，比旧版 4.5s 更短 */
+const TIER_BUDGET_MS = [900, 1500, 1600]
+/** 整条连接最多愿意花在"找端点"上的时间；最后一层会吃掉它的剩余量 */
+const TIER_TOTAL_BUDGET_MS = Number(process.env.RELAY_TIER_TOTAL_MS ?? 3900)
+/** 最后一层至少给这么久，否则等于没试 */
+const TIER_MIN_BUDGET_MS = 800
+/** 每一级取几个候选（池子小的时候自动缩短） */
+const TIER_SIZE = [3, 6, 8]
+/** 在途过多时改成小步推进：覆盖全部候选，只是同时只开更少的连接 */
+const OVERLOAD_TIER_SIZE = [2, 3]
+
+/** 这一路尝试结束（无论胜负都回落在途计数） */
+function releaseAttempt(host, rec, ok, now, reasons) {
+  const entry = getStat(host, rec.ip)
+  entry.pending = Math.max(0, entry.pending - 1)
+  attemptInflight = Math.max(0, attemptInflight - 1)
+  if (ok) { noteSuccess(host, rec.ip, Date.now() - rec.startedAt) }
+  else { noteFailure(host, rec.ip) }
+  recordOutcome(host, rec.ip, ok, now, ok ? Date.now() - rec.startedAt : 0)
+}
+
+/**
+ * 同一级内全并发抢连：谁先回 ServerHello 用谁，其余立刻销毁并记失败。
+ * 语义与 hedgedConnect 一致（成功带出 firstChunk，失败 reject），只是不再错峰。
+ */
+function raceConnect(host, ips, payload, budgetMs) {
+  return new Promise((resolve, reject) => {
+    if (!ips.length) { reject(new Error('race: empty candidate set')); return }
+    const live = new Set()
+    let settled = false
+
+    const timer = setTimeout(() => finishFail(`race budget ${budgetMs}ms`), budgetMs)
+
+    const finishOk = (rec, chunk) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const now = Date.now()
+      releaseAttempt(host, rec, true, now)
+      const ms = now - rec.startedAt
+      // 落选的那几路：回收 pending、记失败、立刻销毁（否则白占连接数）
+      for (const other of live) {
+        if (other === rec) continue
+        releaseAttempt(host, other, false, now)
+        try { other.socket.destroy() } catch {}
+      }
+      live.clear()
+      try { rec.socket.pause() } catch {}
+      resolve({ socket: rec.socket, ip: rec.ip, ms, firstChunk: chunk })
+    }
+
+    const finishFail = (why) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const now = Date.now()
+      for (const rec of live) {
+        releaseAttempt(host, rec, false, now)
+        event('connect', { host, ip: rec.ip, ms: now - rec.startedAt, ok: false, reason: why })
+        try { rec.socket.destroy() } catch {}
+      }
+      live.clear()
+      reject(new Error(why))
+    }
+
+    /** 单路自己死了（连上被 RST / 连不上）：不影响同级的其它路 */
+    const oneDied = (rec, why) => {
+      if (settled || !live.has(rec)) return
+      live.delete(rec)
+      releaseAttempt(host, rec, false, Date.now())
+      event('connect', { host, ip: rec.ip, ms: Date.now() - rec.startedAt, ok: false, reason: why })
+      try { rec.socket.destroy() } catch {}
+      if (!live.size) finishFail('all candidates died')
+    }
+
+    for (const ip of ips) {
+      const entry = getStat(host, ip)
+      entry.pending += 1
+      attemptInflight += 1
+      const rec = { ip, startedAt: Date.now(), socket: null }
+      const socket = net.createConnection({ host: ip, port: UPSTREAM_PORT })
+      rec.socket = socket
+      live.add(rec)
+
+      socket.on('error', () => {}) // 关闭事件统一处理，避免未捕获错误打死进程
+      socket.once('connect', () => {
+        if (settled) { try { socket.destroy() } catch {} ; return }
+        socket.write(payload)
+      })
+      socket.once('data', (chunk) => { finishOk(rec, chunk) })
+      socket.once('close', () => { oneDied(rec, 'closed-before-serverhello') })
+    }
+  })
+}
+
+/**
+ * 单层预算。
+ *
+ * 非最后一层用固定档位（够一次握手）；最后一层把总预算的剩余部分吃满：
+ * 小池（3~6 个候选）常出现"前两层 900+1500ms 没中，第三层只剩 1600ms"的白白浪费，
+ * 大池（40 个候选）又不能让固定档位把总时长顶穿客户端耐心。
+ */
+function tierBudget(index, count, elapsedMs, budgets = TIER_BUDGET_MS, totalMs = TIER_TOTAL_BUDGET_MS) {
+  const remaining = Math.max(TIER_MIN_BUDGET_MS, totalMs - elapsedMs)
+  // 最后一层：剩余时间全给它，别把好不容易剩的预算浪费掉
+  if (index >= count - 1) return remaining
+  // 其余层：既不超过档位，也不吃掉后面各层该得的那份（池子大时层数多，均分才不会超总时长）
+  const left = Math.max(1, count - index)
+  const fair = Math.floor(remaining / left)
+  const base = budgets[index] ?? budgets[budgets.length - 1]
+  return Math.max(TIER_MIN_BUDGET_MS, Math.min(base, fair))
+}
+
+/**
+ * 全灭之后在后台把池子重刷一遍（8s 内只刷一次，单飞由 startValidation 保证）。
+ *
+ * 平时的定时刷新是 15 分钟一次，而实测封锁是分钟级涨落：一轮全灭之后往往几十秒
+ * 就会开窗。等 15 分钟的定时器，等于把整段窗口错过；每 8s 重刷则在开窗后的第一次
+ * 连接就能拿到新鲜候选。
+ */
+const lastAllFailRefresh = new Map()
+function schedulePoolRefresh(host) {
+  const key = String(host).toLowerCase()
+  const now = Date.now()
+  if (now - (lastAllFailRefresh.get(key) ?? 0) < 8000) return
+  lastAllFailRefresh.set(key, now)
+  debug(`all-fail 触发池刷新 ${key}`)
+  void startValidation(key, null).catch(() => {})
+}
+
+/**
+ * 把排好序的候选切成"分级"。
+ *
+ * 不变式：所有候选都必须被覆盖（flatten 后长度等于输入长度）。
+ * 这条曾被打破：在途过多时旧实现把 tiers 砍成只剩第一级，于是 17 个候选只有 3 个被试过。
+ */
+function planTiers(ordered, sizes, overloaded = false) {
+  const eff = overloaded ? OVERLOAD_TIER_SIZE : sizes
+  // 最后一档同时决定"每层最多开几路"：尾巴必须按这个上限切，不能一股脑塞进最后一层，
+  // 否则过载保护形同虚设（17 个候选 → 最后一层 12 路同时打出去）
+  const cap = eff[eff.length - 1] ?? 8
+  const tiers = []
+  let cursor = 0
+  for (const size of eff) {
+    if (cursor >= ordered.length) break
+    tiers.push(ordered.slice(cursor, cursor + size))
+    cursor += size
+  }
+  while (cursor < ordered.length) {
+    tiers.push(ordered.slice(cursor, cursor + cap))
+    cursor += cap
+  }
+  return tiers.filter(tier => tier.length > 0)
+}
+
+/**
+ * 分级抢连：按健康分排序 → 3 路 → 6 路 → 其余。
+ * 返回结构与 hedgedConnect 一致，relay.mjs 可以直接换。
+ */
+async function connectTiered(host, pool, payload, opts = {}) {
+  const now = opts.now ?? Date.now()
+  const { ordered, explored, scores } = rankCandidates(host, pool, { now })
+
+  const budgets = opts.budgets ?? TIER_BUDGET_MS
+  const totalMs = opts.totalMs ?? TIER_TOTAL_BUDGET_MS
+  const startedAt = now
+
+  // 在途太多时缩小每层并发，但**绝不丢候选**。
+  // 原来的写法是 `tiers.length = 1`，等于把池子砍到前 3 个再判死 —— 正是这个算法要修的
+  // 「只试 3 个就判死」老毛病（现场日志：并发一高就出现 race budget 3900ms 却只试 3 个 IP）。
+  const overloaded = attemptInflight >= MAX_INFLIGHT
+  if (overloaded) debug(`inflight ${attemptInflight} >= ${MAX_INFLIGHT}，缩小每层并发为 ${OVERLOAD_TIER_SIZE.join('/')}`)
+  const tiers = planTiers(ordered, opts.sizes ?? TIER_SIZE, overloaded)
+
+  let lastError = new Error('no candidate')
+  for (let i = 0; i < tiers.length; i += 1) {
+    const tier = tiers[i].filter(Boolean)
+    if (!tier.length) continue
+    const elapsed = Date.now() - startedAt
+    const budget = tierBudget(i, tiers.length, elapsed, budgets, totalMs)
+    debug(`tier${i + 1} ${host} 放 ${tier.length} 路（预算 ${budget}ms）：${tier.join(', ')}`)
+    try {
+      const conn = await raceConnect(host, tier, payload, budget)
+      debug(`tier${i + 1} 命中 ${conn.ip} ${conn.ms}ms${explored ? `（含探索候选 ${explored}）` : ''}`)
+      return { ...conn, tier: i + 1, explored }
+    } catch (error) {
+      lastError = error
+    }
+  }
+
+  // 全灭：把当前排名记进日志，便于事后判断「是候选都死了，还是分数排错了」
+  log(`all upstream attempts failed (${host}) 排名前5：${scores.slice(0, 5).map(s => `${s.ip}=${s.score.toFixed(2)}`).join(' ')}`)
+  // 全灭说明这一轮窗口里全池不可达，立刻在后台重刷候选，抓「下一分钟开窗」
+  schedulePoolRefresh(host)
+  throw lastError
+}
+
+/* ------------------------------------------------------------------ *
+ * 主动健康探测：所有连接共享一份「现在谁活着」的实测结果
+ *
+ * 探针是「按健康分反向调度」的：分数高的少探（省流量），分数低的多探（快速
+ * 判死/复活）。Envoy/HAProxy 都是这么干的——故障后端检查更频繁。
+ * 成本：池 21 个 → 平均 2~3 次/秒，与浏览器开多少连接无关。
+ * ------------------------------------------------------------------ */
+
+const PROBE_TICK_MS = Number(process.env.RELAY_PROBE_TICK_MS ?? 1000)
+/** 每次 tick 最多新起几个探针 */
+const PROBE_BATCH = Number(process.env.RELAY_PROBE_BATCH ?? 4)
+const probeInflight = new Set()
+let probeTimer = null
+
+/** 该端点是否到了该探的时候：越坏探得越勤 */
+function probeDue(host, ip, now) {
+  const age = ageOf(host, ip, now)
+  if (!Number.isFinite(age)) return true // 从没测过，立刻探
+  const cls = classify(host, ip, now)
+  const interval = cls === 'bad' ? 3000 : cls === 'weak' ? 4000 : 8000
+  return age >= interval
+}
+
+async function probeTick(hosts, poolGetter) {
+  const now = Date.now()
+  const pending = []
+  for (const host of hosts) {
+    const pool = poolGetter(host) ?? []
+    for (const ip of pool) {
+      if (probeInflight.has(`${host}|${ip}`)) continue
+      if (!probeDue(host, ip, now)) continue
+      pending.push({ host, ip, age: ageOf(host, ip, now) })
+    }
+  }
+  // 最久没测的先探；从没测过的（age=Infinity）排最前
+  pending.sort((a, b) => b.age - a.age)
+
+  for (const item of pending.slice(0, PROBE_BATCH)) {
+    if (probeInflight.size >= PROBE_BATCH * 2) break
+    const key = `${item.host}|${item.ip}`
+    probeInflight.add(key)
+    void validateEndpoint(item.host, item.ip)
+      .then((ms) => {
+        recordOutcome(item.host, item.ip, ms !== null, Date.now(), ms ?? 0)
+        if (ms !== null && !Number.isFinite(ageOf(item.host, item.ip, Date.now() - 1))) { /* noop */ }
+      })
+      .catch(() => { recordOutcome(item.host, item.ip, false, Date.now(), 0) })
+      .finally(() => { probeInflight.delete(key) })
+  }
+}
+
+/** 启动周期探测（幂等）。poolGetter 决定每个域名当前该探哪些 IP */
+function startHealthProbes({ hosts, poolGetter, tickMs = PROBE_TICK_MS } = {}) {
+  if (probeTimer) return probeTimer
+  if (!hosts?.length || typeof poolGetter !== 'function') return null
+  probeTimer = setInterval(() => { void probeTick(hosts, poolGetter) }, tickMs)
+  if (typeof probeTimer.unref === 'function') probeTimer.unref()
+  log(`健康探测已启动：${hosts.join(', ')}（每 ${tickMs}ms 一轮，单轮最多 ${PROBE_BATCH} 个）`)
+  return probeTimer
+}
+
+function stopHealthProbes() {
+  if (probeTimer) clearInterval(probeTimer)
+  probeTimer = null
+}
+
+/* ------------------------------------------------------------------ *
  * 按段扩池：GitHub 的封锁是按 IP 段生效的（实测 20.x 全灭而 140.82.x 全活），
  * 所以一个 /24 抽一个代表 IP 去验证，好段再往里扩几个，成本低且直接对上故障模式。
  * ------------------------------------------------------------------ */
@@ -574,10 +904,6 @@ let discoveryRunning = false
  * ASN 枚举永远找不到，只有社区维护的 hosts 清单会收录。所以定期抓两份清单，
  * 逐条用真实 HTTPS 校验后并入候选池（验证不过的一律丢弃，不污染选择器）。
  */
-const COMMUNITY_HOST_LISTS = [
-  'https://raw.hellogithub.com/hosts',
-  'https://gh-proxy.com/https://raw.githubusercontent.com/maxiaof/github-hosts/master/hosts',
-]
 let communityIpsRunning = false
 
 async function refreshCommunityIps() {
@@ -586,19 +912,11 @@ async function refreshCommunityIps() {
   try {
     const wantedHosts = new Set(WARMUP_HOSTS)
     const pairs = []
-    for (const url of COMMUNITY_HOST_LISTS) {
-      try {
-        const response = await fetch(url, { signal: AbortSignal.timeout(12_000), headers: { 'user-agent': 'github-relay' } })
-        if (!response.ok) continue
-        const text = await response.text()
-        for (const line of text.split(/\r?\n/)) {
-          const match = line.match(/^\s*([\d.]+)\s+(\S+)/)
-          if (!match) continue
-          const host = match[2].toLowerCase()
-          if (!wantedHosts.has(host)) continue
-          pairs.push({ host, ip: match[1] })
-        }
-      } catch { /* 换下一个源 */ }
+    // 统一走 sources.mjs 的多源合并（hellogithub 两个 + GitLab 镜像），单源失败不影响其它
+    const { map: fromCommunity } = await loadCommunitySources({ timeoutMs: 10_000 })
+    for (const [host, ips] of fromCommunity) {
+      if (!wantedHosts.has(host)) continue
+      for (const ip of ips) pairs.push({ host, ip })
     }
     if (!pairs.length) return
 
@@ -633,25 +951,32 @@ async function discoverRanges() {
     for (const host of DISCOVERY_HOSTS) {
       const now = Date.now()
       const tasks = []
+      // 0) 先按"真实解析出来过哪些 IP"动态推导 /24，比静态 KNOWN_RANGES 更贴近当下可用的段。
+      //    多解析器往往返回同段不同尾数的 IP，反推 /24 就能把整段当作待扫目标。
+      const resolved = await resolveAll(host, { timeoutMs: 4000 }).catch(() => ({ ips: [] }))
+      const dynamic24 = deriveRanges(resolved.ips ?? [], { limit: 24 })
+      const cidr24List = [...new Set([
+        ...KNOWN_RANGES.flatMap(cidr => expandCidrTo24(cidr)),
+        ...dynamic24,
+      ])]
+      if (dynamic24.length) debug(`dynamic ranges ${host}: ${dynamic24.join(', ')}`)
       // 1) 每个 /24 抽一个代表 IP，先判断段的好坏
-      for (const cidr of KNOWN_RANGES) {
-        for (const cidr24 of expandCidrTo24(cidr)) {
-          const key = `${host}|${cidr24}`
-          const state = rangeState.get(key)
-          if (state && now - state.at < 60_000) continue // 一分钟内探过就跳过
-          tasks.push(async () => {
-            const [ip] = sampleFrom24(cidr24, [3])
-            const ms = await validateEndpoint(host, ip)
-            rangeState.set(key, { good: ms !== null, at: Date.now() })
-            if (ms !== null) {
-              const bucket = discovered.get(host) ?? new Map()
-              bucket.set(ip, Date.now())
-              discovered.set(host, bucket)
-              debug(`range ${cidr24} 可用（${ip} ${ms}ms）`)
-            }
-            return ms
-          })
-        }
+      for (const cidr24 of cidr24List) {
+        const key = `${host}|${cidr24}`
+        const state = rangeState.get(key)
+        if (state && now - state.at < 60_000) continue // 一分钟内探过就跳过
+        tasks.push(async () => {
+          const [ip] = sampleFrom24(cidr24, [3])
+          const ms = await validateEndpoint(host, ip)
+          rangeState.set(key, { good: ms !== null, at: Date.now() })
+          if (ms !== null) {
+            const bucket = discovered.get(host) ?? new Map()
+            bucket.set(ip, Date.now())
+            discovered.set(host, bucket)
+            debug(`range ${cidr24} 可用（${ip} ${ms}ms）`)
+          }
+          return ms
+        })
       }
       await probeWithConcurrency(tasks, 4)
 
@@ -700,8 +1025,36 @@ function poolFor(host, baseIps) {
   return [...new Set([
     ...(SEED_IPS[host] ?? []),
     ...baseIps,
+    ...knownGoodIps(host),
     ...(bucket ? bucket.keys() : []),
   ])]
+}
+
+/** 按健康分排好序的候选池（给 MITM 层选上游用） */
+function rankPool(host, pool, now = Date.now()) {
+  return rankCandidates(host, pool, { now }).ordered
+}
+
+/**
+ * 真实 SNI 这条路是不是已经被整段阻断？
+ *
+ * 判据：至少 3 个候选有实测数据，且其中最好的那个分数也低于 0.05。
+ * 这个信号驱动 relay.mjs 把 github.com 切到 MITM（换 SNI 连上游）；
+ * 封锁开窗后探针会重新打高分，于是自动切回字节透传。
+ */
+const SNI_BLOCKED_SCORE = 0.05
+const SNI_BLOCKED_MIN_SAMPLES = 3
+function sniLooksBlocked(host, pool, now = Date.now()) {
+  if (!Array.isArray(pool) || pool.length < SNI_BLOCKED_MIN_SAMPLES) return false
+  let known = 0
+  let best = 0
+  for (const ip of pool) {
+    if (!Number.isFinite(ageOf(host, ip, now))) continue
+    known += 1
+    const { score } = scoreOf(host, ip, now)
+    if (score > best) best = score
+  }
+  return known >= SNI_BLOCKED_MIN_SAMPLES && best < SNI_BLOCKED_SCORE
 }
 
 /** 一次建连最多试几个候选。**必须覆盖整个候选池**（上限只做防爆保护）。 */
@@ -1067,9 +1420,10 @@ function cachedIps(host) {
 export {
   LISTEN_HOST, LISTEN_PORT, UPSTREAM_PORT, IDLE_TIMEOUT_MS, MAX_HELLO_BYTES,
   BLOCKED_SNI, blockedConfirmed, WARMUP_HOSTS, SEED_IPS, VALIDATE_RULES,
-  validatedCache, cachedIps, saveCache, validateEndpoint,
+  validatedCache, cachedIps, knownGoodIps, saveCache, validateEndpoint,
   resolveValidated, refreshEndpoints, startValidation,
   stats, throughput, preferred, getStat, noteSuccess, noteFailure, isEjected, costOf, pickNext,
-  poolFor, hedgeWidthFor, hedgedConnect, penalize, reward,
+  poolFor, rankPool, sniLooksBlocked, hedgeWidthFor, hedgedConnect, penalize, reward,
+  raceConnect, connectTiered, tierBudget, planTiers, startHealthProbes, stopHealthProbes, snapshot, MAX_INFLIGHT,
   discoverRanges, refreshCommunityIps, probeThroughputAll, scheduleThroughput,
 }

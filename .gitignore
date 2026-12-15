@@ -14,3 +14,6 @@ install.log
 uninstall.log
 node_modules/
 *.bak-*
+relay-known.json
+# GUI 编译产物（源码在 gui/，由 gui/build.ps1 重新生成）
+gui/dist/

@@ -8,7 +8,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { buildQuery, parseAnswers, dnsParseQuestion, dnsBuildResponse } from '../dns.mjs'
+import { buildQuery, parseAnswers, dnsParseQuestion, dnsBuildResponse, hijackAddress, HIJACK_ADDRESSES } from '../dns.mjs'
 
 /** 手工拼一个查询，用于构造 buildQuery 造不出来的形态（AAAA、压缩指针） */
 function rawQuery(name, type = 1, id = 0x1111) {
@@ -149,4 +149,36 @@ test('解析器兼容真实上游格式：非 A 记录被跳过，只收 A', () 
   const mixed = Buffer.concat([base.subarray(0, 12 + qLen), cname, base.subarray(12 + qLen)])
   mixed.writeUInt16BE(2, 6) // ANCOUNT=2
   assert.deepEqual(parseAnswers(mixed), ['140.82.112.3'])
+})
+test('hijackAddress：不同 GitHub 域名必须拿到不同的回环 IP（否则浏览器会合并连接）', () => {
+  const hosts = [
+    'github.com', 'api.github.com', 'collector.github.com', 'alive.github.com',
+    'github.githubassets.com', 'raw.githubusercontent.com', 'avatars.githubusercontent.com',
+    'codeload.github.com', 'gist.github.com', 'objects.githubusercontent.com',
+  ]
+  const addrs = hosts.map(hijackAddress)
+
+  // 全部落在 127.0.0.2..127.0.0.16，且绝不占用 127.0.0.1
+  for (const a of addrs) {
+    assert.match(a, /^127\.0\.1\.\d+$/, `回环地址格式不对：${a}`)
+    assert.notEqual(a, '127.0.0.1', '127.0.0.1 要留给中继自身，不能被域名占用')
+    assert.ok(HIJACK_ADDRESSES.includes(a), `${a} 必须在被监听的地址列表里`)
+  }
+
+  // 关键不变量：至少一半域名拿到互不相同的地址（哈希冲突在 15 个槽里不可避免，
+  // 但绝不能全部撞到同一个地址——那等于回到了「全合并」的老毛病）
+  const distinct = new Set(addrs).size
+  assert.ok(distinct >= Math.ceil(hosts.length / 2), `不同地址数 ${distinct} 太少（共 ${hosts.length} 个域名）`)
+  assert.ok(new Set(hosts.map(h => hijackAddress(h))).size > 1)
+
+  // 同一个域名必须每次得到同一个地址（否则 DNS 缓存会打架）
+  assert.equal(hijackAddress('github.com'), hijackAddress('GITHUB.COM'))
+  assert.equal(hijackAddress('github.com'), hijackAddress('github.com'))
+})
+
+test('HIJACK_ADDRESSES：监听列表覆盖哈希槽区间且不含 127.0.0.1', () => {
+  assert.ok(HIJACK_ADDRESSES.length >= 4)
+  assert.equal(new Set(HIJACK_ADDRESSES).size, HIJACK_ADDRESSES.length, '监听地址不能重复')
+  assert.ok(!HIJACK_ADDRESSES.includes('127.0.0.1'))
+  for (const a of HIJACK_ADDRESSES) assert.match(a, /^127\.0\.1\.([2-9]|[1-3][0-9]|4[01])$/)
 })
