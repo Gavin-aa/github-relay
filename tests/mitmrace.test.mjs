@@ -20,8 +20,11 @@ import { raceUpstream, resetCells, MITM_RACE_WIDTH } from '../mitm.mjs'
 import { SEED_IPS, poolFor } from '../pool.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const PFX = readFileSync(join(HERE, '..', 'certs', 'mitm.pfx'))
-const PASS = process.env.GH_ACCEL_CA_PASS ?? 'dshrelay'
+// 测试专用的一次性自签证书（tests/fixtures/upstream-test.pfx，口令写死为 testonly）。
+// 不复用本机 certs/mitm.pfx：那张由本机 CA 签发、被 .gitignore 排除，CI 上没有。
+// 别名 SNI 那一档 raceUpstream 本来就不校验证书（rejectUnauthorized:false），自签即可。
+const PFX = readFileSync(join(HERE, 'fixtures', 'upstream-test.pfx'))
+const PASS = 'testonly'
 
 const HOST = 'github.com'
 const ALIAS = 'codeload.github.com' // 别名：rejectUnauthorized=false，自签证书也能过

@@ -20,5 +20,12 @@ jobs:
           node --check dns.mjs
           node --check mitm.mjs
           node --check log.mjs
+          node --check health.mjs
+          node --check sources.mjs
       - name: unit and integration tests
-        run: node --test "tests/*.test.mjs"
+        shell: pwsh
+        run: |
+          # Node 20 的 --test 不展开 glob（"tests/*.test.mjs" 会被当成字面路径 → Could not find），
+          # 由 pwsh 列出文件再传给 node --test，Node 20/22/24 都能跑。
+          $files = Get-ChildItem -Path tests -Filter *.test.mjs | Sort-Object Name | ForEach-Object { $_.FullName }
+          node --test @files

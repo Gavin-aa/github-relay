@@ -17,3 +17,6 @@ node_modules/
 relay-known.json
 # GUI 编译产物（源码在 gui/，由 gui/build.ps1 重新生成）
 gui/dist/
+# 例外：CI 用的测试 fixture，一次性自签证书（CN=github-relay CI upstream test only，
+# 口令 testonly），只给 tests/mitmrace.test.mjs 里的假上游用，不是本机 CA 的 mitm.pfx
+!tests/fixtures/upstream-test.pfx
