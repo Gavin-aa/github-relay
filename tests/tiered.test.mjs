@@ -59,6 +59,18 @@ function cleanPool() {
   stats.clear(); preferred.clear(); throughput.clear(); resetHealth()
 }
 
+/**
+ * 固定 Math.random=0.99：rankCandidates 有 5% 概率做探索，把「没测过」的候选顶到队首。
+ * 本文件验证的是「按健康分排好序后的分级」，用例里全是没测过的假上游时，那台活口
+ * 有 5% × 1/4 的概率被顶进第一级 → tier=1 而不是 2（CI 上偶发：85/86）。
+ * 探索行为本身由 tests/health.test.mjs 专门覆盖，这里关掉它，保持用例确定性。
+ */
+async function withoutExplore(fn) {
+  const saved = Math.random
+  Math.random = () => 0.99
+  try { return await fn() } finally { Math.random = saved }
+}
+
 test('raceConnect：同级 3 路全并发，命中最快回字节的那台，落选立刻销毁', async () => {
   await withUpstreams([[21, 'close'], [22, 'respond'], [23, 'silent']], async ([dead, live, silent]) => {
     cleanPool()
@@ -124,17 +136,19 @@ test('tierBudget：前几层用固定档位，最后一层把剩余总预算吃�
 
 test('connectTiered：第一级全灭自动升到第二级并命中', async () => {
   await withUpstreams([[26, 'close'], [27, 'close'], [28, 'close'], [29, 'respond']], async ([a, b, c, live]) => {
-    cleanPool()
-    const host = 'tier-c.test'
-    // 全部未测过 → 分数相同 → 稳定排序保持 pool 顺序，前三台注定是死的
-    const pool = [a.addr, b.addr, c.addr, live.addr]
-    const conn = await connectTiered(host, pool, 'clienthello', { budgets: [600, 900, 900], sizes: [3, 6, 8] })
+    await withoutExplore(async () => {
+      cleanPool()
+      const host = 'tier-c.test'
+      // 全部未测过 → 分数相同 → 稳定排序保持 pool 顺序，前三台注定是死的
+      const pool = [a.addr, b.addr, c.addr, live.addr]
+      const conn = await connectTiered(host, pool, 'clienthello', { budgets: [600, 900, 900], sizes: [3, 6, 8] })
 
-    assert.equal(conn.ip, live.addr, '第一级全灭后必须升到下一级把它捞出来')
-    assert.equal(conn.tier, 2, '记录命中层级，便于事后看「升级频率」')
-    await sleep(150)
-    for (const u of [a, b, c]) assert.equal(u.state.open, 0, '第一级的死连接必须销毁')
-    conn.socket.destroy()
+      assert.equal(conn.ip, live.addr, '第一级全灭后必须升到下一级把它捞出来')
+      assert.equal(conn.tier, 2, '记录命中层级，便于事后看「升级频率」')
+      await sleep(150)
+      for (const u of [a, b, c]) assert.equal(u.state.open, 0, '第一级的死连接必须销毁')
+      conn.socket.destroy()
+    })
   })
 })
 
