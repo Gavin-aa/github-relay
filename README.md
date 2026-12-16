@@ -7,6 +7,24 @@
 
 ---
 
+## 0. 图形控制台（GitHub-relay.exe）
+
+除命令行外，仓库还提供 Windows 图形控制台，源码在 `gui/RelayGui.cs`。它可查看 443/53 端口、DNS、本地 CA、自启状态和实时日志，并提供启动 / 停止 / 重启 / 连通自检。
+
+- **直接下载**：从 [Releases](https://github.com/Gavin-aa/github-relay/releases/latest) 下载 `GitHub-relay.exe`，放到仓库根目录（与 `relay.mjs` 同级）。
+- **自行编译**（仅用 Windows 自带的 .NET Framework 4.x `csc.exe`，无第三方依赖）：
+
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\gui\build.ps1
+  ```
+
+  产物为 `gui\dist\GitHub-relay.exe`（构建产物由 `.gitignore` 忽略，不提交进 Git）。
+- 首次使用仍需运行 `setup-certs.ps1` 安装本地 CA（否则 `raw.githubusercontent.com` 不可用），并按第 3 节运行 `install.ps1`。双击 exe 会请求管理员权限；非管理员只能查看状态和自检，启动 / 停止 / 重启需要管理员权限。
+
+> `GitHub-relay.exe` 只是控制台：不包含 Node.js 和中继源码，单独拷到其他目录无法工作。
+
+---
+
 ## 1. 架构分层
 
 ```
@@ -100,7 +118,9 @@ relay.mjs ──► pool.mjs ──► dns.mjs ──► log.mjs
 | `dns.mjs` | DNS 编解码、出站解析器、入站 53 服务器 |
 | `mitm.mjs` | ClientHello 解析（`helloInfo`）、MITM 隧道 |
 | `log.mjs` | 日志 + JSONL 旁路 + `--stats` 报表 |
-| `tests/` | 38 个单测/集成测试（`node --test`） |
+| `tests/` | 86 个单测/集成测试（`node --test`） |
+| `gui/RelayGui.cs` | Windows 图形控制台源码（WinForms，.NET Framework 4.x） |
+| `gui/build.ps1` | 编译图形控制台，生成 `gui/dist/GitHub-relay.exe`（不纳入 Git） |
 | `relayctl.ps1` | 11 项控制台菜单（状态/启停/日志/自检/自启/证书/诊断包/恢复出厂） |
 | `install.ps1` / `uninstall.ps1` | 一键安装 / 一键回滚（对称，UTF-8 BOM） |
 | `watchdog.ps1` | 每 5 分钟由计划任务调用，只在 443 不在时拉起 |
@@ -123,7 +143,7 @@ relay.mjs ──► pool.mjs ──► dns.mjs ──► log.mjs
 cd <项目目录>
 node relay.mjs
 
-# 跑全部测试（38 个，约 8 秒；不需要停服务）
+# 跑全部测试（86 个，约 10 秒；不需要停服务）
 node --test tests/*.test.mjs
 
 # 结构化统计（读 relay.jsonl）
@@ -135,6 +155,9 @@ node relay.mjs --selftest
 # 安装 / 回滚
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
+
+# 编译图形控制台（产物 gui\dist\GitHub-relay.exe）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\gui\build.ps1
 ```
 
 `--stats` 输出示例（真实运行结果）：
