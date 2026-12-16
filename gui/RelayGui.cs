@@ -1,4 +1,4 @@
-// GitHub 加速器 · 图形控制台
+// GitHub Relay · 图形控制台
 // 编译：powershell -ExecutionPolicy Bypass -File gui\build.ps1
 // 依赖：只有 Windows 自带的 .NET Framework 4.x（csc.exe），无第三方库。
 using System;
@@ -423,7 +423,7 @@ namespace GitHubAccel
 
         public MainForm()
         {
-            Text = "GitHub 加速器";
+            Text = "GitHub Relay";
             ClientSize = new Size(1000, 700);
             MinimumSize = new Size(880, 560);
             StartPosition = FormStartPosition.CenterScreen;
